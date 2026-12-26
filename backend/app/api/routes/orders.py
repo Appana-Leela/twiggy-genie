@@ -61,6 +61,17 @@ def preview_order(
     )
 
 
+def _csrf_cookie_settings(settings: Settings) -> dict[str, object]:
+    """Use SameSite=None; Secure for cross-origin HTTPS production (Vercel -> Render)."""
+    is_prod = settings.app_env == "production"
+    return {
+        "httponly": True,
+        "samesite": "none" if is_prod else "lax",
+        "secure": is_prod,
+        "max_age": 300,
+    }
+
+
 @router.get("/high-value/{confirmation_record_id}", response_model=HighValueApprovalViewSchema)
 def get_high_value_approval_page_data(
     confirmation_record_id: uuid.UUID,
@@ -75,21 +86,24 @@ def get_high_value_approval_page_data(
         confirmation_record_id=confirmation_record_id,
     )
     csrf_token = secrets.token_urlsafe(32)
+    cookie_opts = _csrf_cookie_settings(settings)
     response.set_cookie(
         key=HV_CSRF_COOKIE_NAME,
         value=csrf_token,
-        httponly=True,
-        samesite="lax",
-        secure=settings.app_env == "production",
-        max_age=300,
+        httponly=bool(cookie_opts["httponly"]),
+        samesite=str(cookie_opts["samesite"]),  # type: ignore[arg-type]
+        secure=bool(cookie_opts["secure"]),
+        max_age=int(cookie_opts["max_age"]),
     )
     response.headers["X-CSRF-Token"] = csrf_token
+    response.headers["Cache-Control"] = "no-store"
     return view
 
 
 @router.post("/high-value/approve", response_model=HighValueApproveResponse)
 def approve_high_value_order(
     payload: HighValueApproveRequest,
+    response: Response,
     current_user: Annotated[UserContext, Depends(require_interactive_user)],
     session: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
@@ -102,6 +116,7 @@ def approve_high_value_order(
     if not x_csrf_token or not tg_hv_csrf or not hmac.compare_digest(x_csrf_token, tg_hv_csrf):
         raise ForbiddenError("Invalid or missing CSRF token.", code="CSRF_INVALID")
 
+    response.headers["Cache-Control"] = "no-store"
     return ConfirmationService(session, settings).approve_high_value_order(
         user_ctx=current_user,
         confirmation_record_id=payload.confirmation_record_id,

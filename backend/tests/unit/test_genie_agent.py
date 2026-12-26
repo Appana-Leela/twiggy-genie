@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from app.agent.conversation import ConversationManager
 from app.agent.orchestrator import is_explicit_confirmation
 from app.agent.prompts.system import PROMPT_VERSION, build_system_prompt
 from app.agent.providers import create_llm_provider
-from app.agent.providers.base import LLMMessage, ToolDefinition
-from app.agent.providers.gemini import GeminiProvider, parse_gemini_response
+from app.agent.providers.base import LLMMessage, ToolCallRequest, ToolDefinition, ToolResultMessage
+from app.agent.providers.gemini import GeminiProvider, _to_gemini_contents, parse_gemini_response
 from app.core.config import Settings
 from app.core.exceptions import DomainError
 
@@ -128,3 +130,106 @@ async def test_gemini_adapter_disables_auto_function_calling_and_redacts_errors(
     assert exc.value.code == "LLM_PROVIDER_ERROR"
     assert "AIzaSy" not in exc.value.message
     assert "[REDACTED_API_KEY]" in exc.value.message
+
+
+def test_to_gemini_contents_groups_parallel_tools_and_drops_orphans() -> None:
+    msgs = [
+        # Orphan leading tool response must be dropped!
+        LLMMessage(
+            role="tool",
+            tool_results=(ToolResultMessage(call_id="orphan", name="view_cart", content={"items": []}),),
+        ),
+        LLMMessage(role="user", content="Find spicy veg food"),
+        LLMMessage(
+            role="assistant",
+            content="",
+            tool_calls=(
+                ToolCallRequest(id="c1", name="search_restaurants", arguments={"city": "Bengaluru"}),
+                ToolCallRequest(id="c2", name="view_cart", arguments={}),
+                ToolCallRequest(id="c3", name="get_menu", arguments={"restaurant_id": "R001"}),
+            ),
+        ),
+        # Deliberately pass separate LLMMessage(role="tool") blocks to verify Gemini adapter merges them.
+        LLMMessage(role="tool", tool_results=(ToolResultMessage(call_id="c1", name="search_restaurants", content={"count": 1}),)),
+        LLMMessage(role="tool", tool_results=(ToolResultMessage(call_id="c2", name="view_cart", content={"items": []}),)),
+        LLMMessage(role="tool", tool_results=(ToolResultMessage(call_id="c3", name="get_menu", content={"dishes": []}),)),
+        LLMMessage(role="assistant", content="Here are your options."),
+        LLMMessage(role="user", content="Add the first one"),
+    ]
+    contents = _to_gemini_contents(msgs)
+    assert [c.role for c in contents] == ["user", "model", "user", "model", "user"]
+    assert len(contents[1].parts) == 3
+    assert all(p.function_call is not None for p in contents[1].parts)
+    assert len(contents[2].parts) == 3
+    assert all(p.function_response is not None for p in contents[2].parts)
+
+
+def test_conversation_manager_to_llm_history_groups_tools_and_truncates_cleanly() -> None:
+    uid = uuid.uuid4()
+    cid = uuid.uuid4()
+
+    def _row(role: str, content: str = "", tool_calls=None, tool_name=None, tool_result=None):
+        return SimpleNamespace(
+            role=role,
+            content=content,
+            tool_calls=tool_calls,
+            tool_name=tool_name,
+            tool_result=tool_result,
+        )
+
+    rows = [
+        # Turn 1 (should be dropped cleanly when limit=6!)
+        _row("user", "old turn"),
+        _row("assistant", "old reply"),
+        # Turn 2 with 3 parallel tool calls + follow-up (6 rows total)
+        _row("user", "Find food"),
+        _row(
+            "assistant",
+            "",
+            tool_calls=[
+                {"id": "c1", "name": "search_restaurants", "arguments": {"city": "Bengaluru"}},
+                {"id": "c2", "name": "get_menu", "arguments": {"restaurant_id": "R001"}},
+                {"id": "c3", "name": "view_cart", "arguments": {}},
+            ],
+        ),
+        _row("tool", tool_name="search_restaurants", tool_result={"call_id": "c1", "output": {"count": 18}, "is_error": False}),
+        _row("tool", tool_name="get_menu", tool_result={"call_id": "c2", "output": {"dish_count": 5}, "is_error": False}),
+        _row("tool", tool_name="view_cart", tool_result={"call_id": "c3", "output": {"items": []}, "is_error": False}),
+        _row("assistant", "Found 5 safe dishes."),
+        # Turn 3: incomplete crashed tool call (only 1 of 2 tool results) must be dropped cleanly
+        _row("user", "Try crashing"),
+        _row(
+            "assistant",
+            "",
+            tool_calls=[
+                {"id": "x1", "name": "view_cart", "arguments": {}},
+                {"id": "x2", "name": "get_menu", "arguments": {"restaurant_id": "R001"}},
+            ],
+        ),
+        _row("tool", tool_name="view_cart", tool_result={"call_id": "x1", "output": {}, "is_error": False}),
+        # Turn 4: clean follow-up
+        _row("user", "Order D0001"),
+        _row("assistant", "Ready to preview D0001."),
+    ]
+
+    mgr = ConversationManager(session=MagicMock())
+    mgr.list_messages = MagicMock(return_value=rows)  # type: ignore[method-assign]
+
+    # limit=8 keeps Turn 2 (6 rows) + Turn 4? Let's test Turn 2 + Turn 3 + Turn 4 directly (limit=11)
+    hist_full = mgr.to_llm_history(user_id=uid, conversation_id=cid, limit=11)
+    assert [m.role for m in hist_full] == ["user", "assistant", "tool", "assistant", "user", "user", "assistant"]
+    assert len(hist_full[1].tool_calls) == 3
+    assert len(hist_full[2].tool_results) == 3
+    assert [tr.call_id for tr in hist_full[2].tool_results] == ["c1", "c2", "c3"]
+
+    # Tight limit=4 never cuts mid-Turn-2 (keeps Turn 4 intact without orphan tool rows)
+    hist_short = mgr.to_llm_history(user_id=uid, conversation_id=cid, limit=4)
+    assert hist_short[0].role == "user"
+    assert all(m.role != "tool" for m in hist_short)
+
+    # Single huge turn (6 rows) exceeding limit=3 is still returned intact rather than split mid-exchange!
+    rows_turn2_only = rows[2:8]
+    mgr.list_messages = MagicMock(return_value=rows_turn2_only)  # type: ignore[method-assign]
+    hist_atomic = mgr.to_llm_history(user_id=uid, conversation_id=cid, limit=3)
+    assert [m.role for m in hist_atomic] == ["user", "assistant", "tool", "assistant"]
+    assert len(hist_atomic[2].tool_results) == 3

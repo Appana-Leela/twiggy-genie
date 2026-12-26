@@ -29,7 +29,10 @@ def test_health_liveness_returns_ok(clean_env: None) -> None:
     data = response.json()
     assert data["status"] == "ok"
     assert data["service"] == "Twiggy Genie"
-    assert data["phase"] == "phase-7-genie"
+    assert data["phase"] == "release-0.1.0"
+    assert "phase-7-genie" not in str(data)
+    assert "database_url" not in str(data).lower()
+    assert "secret" not in str(data).lower()
     assert "X-Request-ID" in response.headers
 
 

@@ -102,10 +102,71 @@ class ConversationManager:
         conversation_id: uuid.UUID,
         limit: int = 24,
     ) -> list[LLMMessage]:
+        """Build turn-aligned LLM history with grouped tool results.
+
+        Invariants:
+        1. Consecutive `tool` rows following an `assistant` tool-call message are grouped
+           into a single `LLMMessage(role="tool", tool_results=(...))`.
+        2. History truncation (`limit`) ONLY cuts at clean `user`-turn boundaries so a
+           tool-call/tool-response exchange is never split in half.
+        3. Orphan leading tool responses (without a preceding assistant tool call) and
+           unpaired assistant tool calls (without matching tool responses) are omitted.
+        """
         rows = self.list_messages(user_id=user_id, conversation_id=conversation_id)
-        recent = rows[-limit:] if limit > 0 else rows
+        turns: list[list[Message]] = []
+        for row in rows:
+            if row.role == "user" or not turns:
+                turns.append([row])
+            else:
+                turns[-1].append(row)
+
+        if limit > 0 and len(rows) > limit:
+            selected_turns: list[list[Message]] = []
+            msg_count = 0
+            for turn in reversed(turns):
+                if selected_turns and msg_count + len(turn) > limit:
+                    break
+                selected_turns.append(turn)
+                msg_count += len(turn)
+            selected_turns.reverse()
+            recent = [m for turn in selected_turns for m in turn]
+        else:
+            recent = list(rows)
+
         history: list[LLMMessage] = []
+        pending_tool_results: list[ToolResultMessage] = []
+        has_preceding_tool_calls = False
+
+        def _flush_tools() -> None:
+            nonlocal pending_tool_results, has_preceding_tool_calls
+            if has_preceding_tool_calls and history and history[-1].tool_calls:
+                expected_count = len(history[-1].tool_calls)
+                if len(pending_tool_results) == expected_count:
+                    history.append(LLMMessage(role="tool", tool_results=tuple(pending_tool_results)))
+                else:
+                    # Drop incomplete/orphaned tool-call exchange so Gemini never rejects history.
+                    history.pop()
+            pending_tool_results = []
+            has_preceding_tool_calls = False
+
         for row in recent:
+            if row.role == "tool":
+                if has_preceding_tool_calls:
+                    pending_tool_results.append(
+                        ToolResultMessage(
+                            call_id=str((row.tool_result or {}).get("call_id", "")),
+                            name=row.tool_name or "",
+                            content=dict((row.tool_result or {}).get("output") or {}),
+                            is_error=bool((row.tool_result or {}).get("is_error", False)),
+                        )
+                    )
+                continue
+
+            _flush_tools()
+            if history and history[-1].role == "assistant" and history[-1].tool_calls:
+                # Never leave an unpaired assistant tool-call turn without tool responses.
+                history.pop()
+
             if row.role == "user":
                 history.append(LLMMessage(role="user", content=row.content))
             elif row.role == "assistant":
@@ -118,20 +179,11 @@ class ConversationManager:
                     for tc in (row.tool_calls or [])
                 )
                 history.append(LLMMessage(role="assistant", content=row.content, tool_calls=tcs))
-            elif row.role == "tool":
-                history.append(
-                    LLMMessage(
-                        role="tool",
-                        tool_results=(
-                            ToolResultMessage(
-                                call_id=str((row.tool_result or {}).get("call_id", "")),
-                                name=row.tool_name or "",
-                                content=dict((row.tool_result or {}).get("output") or {}),
-                                is_error=bool((row.tool_result or {}).get("is_error", False)),
-                            ),
-                        ),
-                    )
-                )
+                has_preceding_tool_calls = bool(tcs)
+
+        _flush_tools()
+        if history and history[-1].role == "assistant" and history[-1].tool_calls:
+            history.pop()
         return history
 
     def find_latest_preview_confirmation_id(

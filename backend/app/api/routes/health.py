@@ -32,7 +32,7 @@ def health_check() -> HealthResponse:
         service=settings.app_name,
         version=settings.app_version,
         environment=settings.app_env,
-        phase="phase-7-genie",
+        phase=f"release-{settings.app_version}",
     )
 
 

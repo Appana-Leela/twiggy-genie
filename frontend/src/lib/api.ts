@@ -1,4 +1,9 @@
 import axios, { AxiosError } from "axios";
+import {
+  isAuthFailureError,
+  retryOnTransientError,
+  type RetryOptions,
+} from "@/lib/authResilience";
 import type {
   AddressResponse,
   Cart,
@@ -30,9 +35,11 @@ export function getApiAccessToken(): string | null {
   return activeAccessToken;
 }
 
+export const API_TIMEOUT_MS = 60000;
+
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 15000,
+  timeout: API_TIMEOUT_MS,
   headers: { "Content-Type": "application/json" },
 });
 
@@ -76,6 +83,17 @@ export async function fetchMe(): Promise<CurrentUserResponse> {
   const { data } = await apiClient.get<CurrentUserResponse>("/api/auth/me");
   return data;
 }
+
+export async function fetchMeWithRetry(options?: RetryOptions): Promise<CurrentUserResponse> {
+  return retryOnTransientError(() => fetchMe(), {
+    maxRetries: 2,
+    baseDelayMs: 1500,
+    slowThresholdMs: 4000,
+    ...options,
+  });
+}
+
+export { isAuthFailureError };
 
 export async function apiLogout(): Promise<void> {
   await apiClient.post("/api/auth/logout");

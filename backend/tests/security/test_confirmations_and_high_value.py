@@ -248,3 +248,57 @@ def test_high_value_approval_end_to_end_and_bypass_defenses(sec_env) -> None:
     placed = client.post("/api/orders", headers=hs, json={"confirmation_id": prev2["confirmation_id"]})
     assert placed.status_code == 201
     assert placed.json()["pricing"]["total"] == "2744"
+
+
+def test_high_value_csrf_cookie_attributes_for_cross_origin_production(sec_env) -> None:
+    client, settings, make_supa, _make_eval = sec_env
+    _uid, hs = make_supa()
+    prod_origin = "https://twiggy-genie-xi-two.vercel.app"
+    prod_settings = settings.model_copy(
+        update={
+            "app_env": "production",
+            "frontend_url": prod_origin,
+            "cors_origins": prod_origin,
+        }
+    )
+    client.app.dependency_overrides[get_settings] = lambda: prod_settings
+
+    # Use HTTPS base_url so the client genuinely enforces & returns Secure; SameSite=None cookies.
+    https_client = TestClient(client.app, base_url="https://testserver")
+    https_client.post("/api/cart/items", headers=hs, json={"dish_id": "D0001", "quantity": 7})
+    prev = https_client.post("/api/orders/preview", headers=hs, json={}).json()
+
+    view = https_client.get(f"/api/orders/high-value/{prev['confirmation_record_id']}", headers=hs)
+    assert view.status_code == 200
+    assert view.headers.get("cache-control") == "no-store"
+    set_cookie = view.headers.get("set-cookie", "").lower()
+    assert "tg_hv_csrf=" in set_cookie
+    assert "samesite=none" in set_cookie
+    assert "secure" in set_cookie
+    assert "httponly" in set_cookie
+
+    csrf = view.headers["X-CSRF-Token"]
+    # Wrong Origin still rejected even with valid CSRF token!
+    bad_origin = https_client.post(
+        "/api/orders/high-value/approve",
+        headers={**hs, "Origin": "https://attacker.example", "X-CSRF-Token": csrf},
+        json={
+            "confirmation_record_id": prev["confirmation_record_id"],
+            "cart_snapshot_hash": prev["cart_snapshot_hash"],
+        },
+    )
+    assert bad_origin.status_code == 403
+    assert bad_origin.json()["code"] == "ORIGIN_MISMATCH"
+
+    # Cross-origin Vercel Origin with matching CSRF succeeds and returns no-store.
+    ok_approve = https_client.post(
+        "/api/orders/high-value/approve",
+        headers={**hs, "Origin": prod_origin, "X-CSRF-Token": csrf},
+        json={
+            "confirmation_record_id": prev["confirmation_record_id"],
+            "cart_snapshot_hash": prev["cart_snapshot_hash"],
+        },
+    )
+    assert ok_approve.status_code == 200
+    assert ok_approve.headers.get("cache-control") == "no-store"
+    assert ok_approve.json()["approved"] is True

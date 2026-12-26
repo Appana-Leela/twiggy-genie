@@ -26,12 +26,38 @@ logger = logging.getLogger("twiggy_genie.agent.gemini")
 
 
 def _to_gemini_contents(messages: list[LLMMessage]) -> list[types.Content]:
+    """Serialize normalized messages into strict Gemini-valid Content sequences."""
     contents: list[types.Content] = []
+    pending_fn_responses: list[types.Part] = []
+    prev_was_fn_call = False
+
+    def _flush_fn_responses() -> None:
+        nonlocal pending_fn_responses, prev_was_fn_call
+        if pending_fn_responses and prev_was_fn_call:
+            contents.append(types.Content(role="user", parts=pending_fn_responses))
+        pending_fn_responses = []
+        prev_was_fn_call = False
+
     for msg in messages:
+        if msg.role == "tool":
+            if not prev_was_fn_call:
+                continue
+            for tr in msg.tool_results:
+                pending_fn_responses.append(
+                    types.Part.from_function_response(
+                        name=tr.name,
+                        response={"result": tr.content, "is_error": tr.is_error},
+                    )
+                )
+            continue
+
+        _flush_fn_responses()
+
         if msg.role == "user":
             contents.append(
                 types.Content(role="user", parts=[types.Part.from_text(text=msg.content)])
             )
+            prev_was_fn_call = False
         elif msg.role == "assistant":
             parts: list[types.Part] = []
             if msg.content:
@@ -40,16 +66,9 @@ def _to_gemini_contents(messages: list[LLMMessage]) -> list[types.Content]:
                 parts.append(types.Part.from_function_call(name=tc.name, args=dict(tc.arguments)))
             if parts:
                 contents.append(types.Content(role="model", parts=parts))
-        elif msg.role == "tool":
-            parts = [
-                types.Part.from_function_response(
-                    name=tr.name,
-                    response={"result": tr.content, "is_error": tr.is_error},
-                )
-                for tr in msg.tool_results
-            ]
-            if parts:
-                contents.append(types.Content(role="user", parts=parts))
+                prev_was_fn_call = bool(msg.tool_calls)
+
+    _flush_fn_responses()
     return contents
 
 
